@@ -1,0 +1,4 @@
+- insert:
+    - id: godot-scene-and-ui-guard
+      name: 'godot-scene-and-ui-guard'
+      config: {}

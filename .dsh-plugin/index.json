@@ -1,0 +1,23 @@
+{
+  "name": "godot-scene-and-ui-guard",
+  "version": "1.0.0",
+  "title": "Godot Scene and UI Guard",
+  "description": "DSH-пакет аудита UI-вёрстки (4.1), ввода/сигналов/жизненного цикла (4.2-4.3), живых путей ресурсов (4.4) и структурного линтинга (4.5) Godot 4.8: --audit/--selftest/--mcp (stdio JSON-RPC 2.0); скиллы godot-ui-layout-guard/godot-signal-input-guard/godot-resource-path-validator; слэш-команда /audit-ui-flow. Пути относительные (${PLUGIN_ROOT}), работает в любом проекте.",
+  "source": "local",
+  "repository": "~/godot-scene-and-ui-guard",
+  "skills": [
+    "godot-ui-layout-guard",
+    "godot-signal-input-guard",
+    "godot-resource-path-validator"
+  ],
+  "commands": [
+    "audit-ui-flow"
+  ],
+  "mcpServers": [
+    "godot-scene-ui-audit"
+  ],
+  "install": {
+    "method": "local-dir",
+    "path": "~/godot-scene-and-ui-guard"
+  }
+}
