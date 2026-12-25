@@ -56,6 +56,8 @@ RULES: Dict[str, str] = {
     "DUPLICATE_HANDLER_NAME": "повторное объявление func _on_* с тем же именем в одном .gd - второй обработчик тихо переопределяет первый (п.4.3)",
     "STRUCT_TWO_STATEMENTS_ONE_LINE": "два оператора в одной строке (через ';' или склеенные табуляцией) - после программной правки строками Parse Error (п.4.5)",
     "STRUCT_ZERO_INDENT_KEYWORD": "оператор if/for/elif/var/while/match на нулевом отступе внутри тела функции - потерян ведущий таб при правке строками (п.4.5)",
+    "UI_CANVAS_LAYER_ANCHOR": "set_anchors_and_offsets_preset на самом CanvasLayer (self) - у CanvasLayer нет якорей Control; вызывай только на дочернем Control (п.4.1)",
+    "LOOK_AT_BEFORE_ADD_CHILD": "look_at(...) у Node3D/Camera3D до add_child(...) того же узла - вне дерева look_at даёт Parse Error; сначала add_child, затем look_at, или look_at_from_position (п.4.2)",
 }
 
 _SEVERITY: Dict[str, str] = {
@@ -73,6 +75,8 @@ _SEVERITY: Dict[str, str] = {
     "DUPLICATE_HANDLER_NAME": "warning",
     "STRUCT_TWO_STATEMENTS_ONE_LINE": "warning",
     "STRUCT_ZERO_INDENT_KEYWORD": "warning",
+    "UI_CANVAS_LAYER_ANCHOR": "error",
+    "LOOK_AT_BEFORE_ADD_CHILD": "error",
     "FILE_UNREADABLE": "error",
 }
 
@@ -84,6 +88,7 @@ _RE_SCRIPT_ATTR = re.compile(r"""script="(res://[^"]+)""")
 _RE_OFFSET_LEFT = re.compile(r"offset_left\s*=\s*(\d+)")
 _RE_SELF_MODULATE_ZERO = re.compile(r"self_modulate\s*=\s*Color\s*\([^)]*,\s*0(?:\.0+)?\s*\)|self_modulate\.a\s*=\s*0(?:\.0+)?")
 _RE_UI_TOKEN = re.compile(r"\b(Control|PanelContainer|ColorRect|ProgressBar|CanvasLayer)\b")
+_RE_EXTENDS = re.compile(r"^\s*extends\s+(\w+)")
 _RE_DIMMER_NAME = re.compile(r"(dimmer|_dim\b|overlay|fade|blackout|tint)", re.IGNORECASE)
 _RE_FUNC = re.compile(r"^(\t*)func\s+(\w+)")
 _RE_SUPER_READY = re.compile(r"super\._ready\s*\(")
@@ -178,6 +183,8 @@ def check_res_paths_tscn(text: str, path: Path, project_root: Path) -> List[Dict
         for rx in (_RE_PATH_ATTR, _RE_SCRIPT_ATTR):
             for mm in rx.finditer(line):
                 rel = mm.group(1)
+                if rel.startswith("res://"):
+                    rel = rel[6:]
                 fs_path = project_root / rel
                 if not fs_path.is_file():
                     findings.append({"rule": "RES_PATH_MISSING", "severity": _SEVERITY["RES_PATH_MISSING"],
@@ -192,13 +199,23 @@ def check_ui_layout(text: str, path: Path) -> List[Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
     if not is_ui_file(text):
         return findings
+    extends_m = _RE_EXTENDS.search(text)
+    extends_cls = extends_m.group(1) if extends_m else ""
+    is_canvas_layer = extends_cls == "CanvasLayer"
     has_full_rect = "PRESET_FULL_RECT" in text
     uses_anchors = "set_anchors_and_offsets_preset" in text or "anchors_preset" in text
-    extends_root_ui = "extends Control" in text or "extends PanelContainer" in text or "extends CanvasLayer" in text
-    if uses_anchors and extends_root_ui and not has_full_rect:
+    extends_root_ui = extends_cls in ("Control", "PanelContainer", "CanvasLayer")
+    if uses_anchors and extends_root_ui and not has_full_rect and not is_canvas_layer:
         findings.append({"rule": "UI_ROOT_NOT_FULL_RECT", "severity": _SEVERITY["UI_ROOT_NOT_FULL_RECT"],
                          "file": str(path), "line": 1,
-                         "message": "UI-скрипт с extends Control/PanelContainer/CanvasLayer задаёт якоря без PRESET_FULL_RECT - корневой экран не полноэкранный (эвристика: нет токена PRESET_FULL_RECT)"})
+                         "message": "UI-скрипт с extends Control/PanelContainer задаёт якоря без PRESET_FULL_RECT - корневой экран не полноэкранный (эвристика: нет токена PRESET_FULL_RECT)"})
+    if is_canvas_layer:
+        for i, line in enumerate(text.splitlines(), start=1):
+            code = _comment_stripped(line)
+            if re.match(r"^\s*(self\.)?set_anchors_and_offsets_preset\s*\(", code):
+                findings.append({"rule": "UI_CANVAS_LAYER_ANCHOR", "severity": _SEVERITY["UI_CANVAS_LAYER_ANCHOR"],
+                                 "file": str(path), "line": i,
+                                 "message": "set_anchors_and_offsets_preset на самом CanvasLayer/у self - у CanvasLayer нет якорей Control; зови только на дочернем Control (п.4.1)"})
     if extends_root_ui and _RE_SELF_MODULATE_ZERO.search(text):
         findings.append({"rule": "UI_SELF_MODULATE_ALPHA_ZERO", "severity": _SEVERITY["UI_SELF_MODULATE_ALPHA_ZERO"],
                          "file": str(path), "line": 1,
@@ -279,6 +296,30 @@ def check_signals_input_lifecycle(text: str, path: Path) -> List[Dict[str, Any]]
                              "message": f"обработчик {name} объявлен {count} раза в одном .gd - второй тихо переопределяет первый (п.4.3)"})
     return findings
 
+def check_look_at_before_add_child(text: str, path: Path) -> List[Dict[str, Any]]:
+    """look_at(...) у Node3D/Camera3D раньше add_child(...) того же узла - Parse Error вне дерева."""
+    findings: List[Dict[str, Any]] = []
+    extends_m = _RE_EXTENDS.search(text)
+    extends_cls = extends_m.group(1) if extends_m else ""
+    if extends_cls not in ("Node3D", "Camera3D"):
+        return findings
+    lines = text.splitlines()
+    child_line: Dict[str, int] = {}
+    for i, line in enumerate(lines, start=1):
+        for nm in re.findall(r"\badd_child\s*\(\s*(\w+)", line):
+            child_line.setdefault(nm, i)
+    for i, line in enumerate(lines, start=1):
+        m = re.search(r"(\w+)\.look_at\s*\(", line)
+        if not m:
+            continue
+        nm = m.group(1)
+        if nm in child_line and i < child_line[nm]:
+            findings.append({"rule": "LOOK_AT_BEFORE_ADD_CHILD", "severity": _SEVERITY["LOOK_AT_BEFORE_ADD_CHILD"],
+                             "file": str(path), "line": i,
+                             "message": nm + ".look_at(...) раньше add_child(" + nm + ") - у Node3D вне дерева look_at даёт Parse Error; сначала add_child, затем look_at, или look_at_from_position (п.4.2)"})
+    return findings
+
+
 def check_structural(text: str, path: Path) -> List[Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
     lines = text.splitlines()
@@ -317,6 +358,7 @@ def audit_file(p: Path, project_root: Path) -> List[Dict[str, Any]]:
         findings += check_res_paths_gd(text, p, project_root)
         findings += check_ui_layout(text, p)
         findings += check_signals_input_lifecycle(text, p)
+        findings += check_look_at_before_add_child(text, p)
         findings += check_structural(text, p)
     elif p.suffix in (".tscn", ".tres"):
         findings += check_res_paths_tscn(text, p, project_root)
@@ -379,6 +421,20 @@ if _ready:
 \tpass
 """
 
+SELFTEST_BAD_GD_CANVASLAYER = """extends CanvasLayer
+
+func _ready() -> void:
+\tset_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+"""
+
+SELFTEST_BAD_GD_LOOKAT = """extends Node3D
+
+func _ready() -> void:
+\tvar cam = Camera3D.new()
+\tcam.look_at(Vector3(0, 1.3, 0.2))
+\tadd_child(cam)
+"""
+
 SELFTEST_BAD_GD_TABGLUE = """extends Node
 
 func _ready():
@@ -416,10 +472,14 @@ def run_selftest() -> Dict[str, Any]:
         (root / "scripts").mkdir()
         (root / "scenes").mkdir()
         bad_gd = root / "scripts" / "bad.gd"
+        bad_canvas = root / "scripts" / "bad_canvas.gd"
+        bad_lookat = root / "scripts" / "bad_lookat.gd"
         bad_tab = root / "scripts" / "bad_tab.gd"
         bad_tscn = root / "scenes" / "bad.tscn"
         clean_gd = root / "scripts" / "clean.gd"
         bad_gd.write_text(SELFTEST_BAD_GD, encoding="utf-8")
+        bad_canvas.write_text(SELFTEST_BAD_GD_CANVASLAYER, encoding="utf-8")
+        bad_lookat.write_text(SELFTEST_BAD_GD_LOOKAT, encoding="utf-8")
         bad_tab.write_text(SELFTEST_BAD_GD_TABGLUE, encoding="utf-8")
         bad_tscn.write_text(SELFTEST_BAD_TSCN, encoding="utf-8")
         clean_gd.write_text(SELFTEST_CLEAN_GD, encoding="utf-8")
@@ -431,6 +491,7 @@ def run_selftest() -> Dict[str, Any]:
             "LIFECYCLE_ADD_CHILD_IN_READY", "INPUT_UNHANDLED_NO_HANDLED",
             "SUPER_READY_ORDER", "CONNECT_AFTER_SUPER", "DUPLICATE_HANDLER_NAME",
             "STRUCT_TWO_STATEMENTS_ONE_LINE", "STRUCT_ZERO_INDENT_KEYWORD",
+            "UI_CANVAS_LAYER_ANCHOR", "LOOK_AT_BEFORE_ADD_CHILD",
         }
         found = set(result.get("by_rule", {}).keys())
         missing = sorted(expected_rules - found)
